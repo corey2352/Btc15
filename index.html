@@ -63,6 +63,7 @@ select,input[type=password]{font:inherit;color:var(--ink);background:var(--track
 #toast{position:fixed;top:calc(env(safe-area-inset-top) + 10px);left:16px;right:16px;max-width:528px;margin:0 auto;background:var(--ink);color:var(--bg);border-radius:14px;padding:12px 16px;z-index:9;font-size:15px}#toast b{display:block;font-size:17px}
 .frames{display:grid;grid-template-columns:1fr 1fr;gap:10px 14px;margin:12px 0}.frames span{font-size:13px}.frames div>span{display:block;color:var(--dim)}.frames b,.frames b span{font-size:16px}
 .frames b .up{color:var(--up)}.frames b .down{color:var(--down)}
+.strip{display:flex;height:14px;border-radius:7px;overflow:hidden;margin:10px 0 4px;background:var(--track)}.strip i{background:var(--track)}.strip .u{background:var(--up)}.strip .d{background:var(--down)}
 </style>
 </head>
 <body>
@@ -83,7 +84,7 @@ select,input[type=password]{font:inherit;color:var(--ink);background:var(--track
 /* Line-for-line port of app/features.py, model.py, explain.py and stats.py.
    tests/test_phone.py checks it against the Python original on real prices. */
 (G => {
-const EPS = 1e-12, WARM = 12000, clip = (x, a, b) => Math.min(b, Math.max(a, x)), sgn = Math.sign;
+const EARLY = .56, EPS = 1e-12, WARM = 12000, clip = (x, a, b) => Math.min(b, Math.max(a, x)), sgn = Math.sign;
 const expit = x => 1 / (1 + Math.exp(-x)), logit = (p, c = 1e-4) => { p = clip(p, c, 1 - c); return Math.log(p / (1 - p)); };
 function ndtr(x) { // normal CDF: series near 0, continued fraction in the tails (double precision)
   const a = Math.abs(x); if (a > 38) return x > 0 ? 1 : 0; const d = Math.exp(-a * a / 2) / Math.sqrt(2 * Math.PI); let q;
@@ -222,19 +223,27 @@ function trend(r) {
   return {setup, label: s >= 3 ? 'Strong uptrend' : s >= 1 ? 'Leaning up' : s <= -3 ? 'Strong downtrend' : s <= -1 ? 'Leaning down' : 'Sideways', dir: sgn(s), frames: a, patterns: P};
 }
 
+// Direction over the past hours. A turn counts once it has held for 10 minutes, dated from when it began.
+function trendLog(at, from, to, old) {
+  const L = old && old.to >= from && old.to < to ? old : {pts: [], turns: [], cur: null, cand: null, to: from - 60};
+  for (let e = L.to + 60; e <= to; e += 60) { const f = at(e); if (!f) continue; const d = trend(f).dir; L.pts.push([e, d]);
+    if (d === L.cur) L.cand = null; else { if (!L.cand || L.cand.d !== d) L.cand = {d, t: e}; if (L.cur === null || e - L.cand.t >= 600) { L.turns.push({t: L.cand.t, seen: e, from: L.cur, to: d}); L.cur = d; L.cand = null; } } }
+  L.to = to; L.pts = L.pts.filter(p => p[0] > to - 21600); return L;
+}
+
 // ------------------------------------------------------------------ track record
 function agg(R) { const n = R.length; if (!n) return {n: 0}; const k = R.filter(r => r.correct).length, z = 1.96, p = k / n, d = 1 + z * z / n, c = p + z * z / (2 * n), h = z * Math.sqrt(p * (1 - p) / n + z * z / (4 * n * n));
   const o = {n, wins: k, losses: n - k, acc: p, ci: [(c - h) / d, (c + h) / d]}, N = R.filter(r => r.actual !== 'FLAT');
   if (N.length) { o.brier = 0; o.logloss = 0; for (const r of N) { const y = r.actual === 'UP', q = clip(r.p_up, 1e-6, 1 - 1e-6); o.brier += (q - y) ** 2 / N.length; o.logloss -= Math.log(y ? q : 1 - q) / N.length; } } return o; }
-function stats(C, minute, mode) { // C: graded candles newest first; mode 0 all, 1 signals only, 2 seen live only
-  const pick = m => C.filter(c => c.result && c.snaps[m]).map(c => { const s = c.snaps[m]; return {...s, p_up: s.p, direction: s.p > .5 ? 'UP' : 'DOWN', actual: c.result, correct: (s.p > .5 ? 'UP' : 'DOWN') === c.result, open: c.open}; }).filter(r => mode === 1 ? r.sig : mode === 2 ? r.live : true);
+function stats(C, minute, mode) { // C: graded candles newest first; mode 0 all, 1 signals only, 2 seen live only, 3 early calls
+  if (mode === 3) minute = 0; const pick = m => C.filter(c => c.result && c.snaps[m] && (mode !== 3 || Math.max(c.snaps[0]?.p ?? 0, 1 - (c.snaps[0]?.p ?? 1)) >= EARLY)).map(c => { const s = c.snaps[m]; return {...s, p_up: s.p, direction: s.p > .5 ? 'UP' : 'DOWN', actual: c.result, correct: (s.p > .5 ? 'UP' : 'DOWN') === c.result, open: c.open}; }).filter(r => mode === 1 ? r.sig : mode === 2 ? r.live : true);
   const R = pick(minute), conf = r => Math.max(r.p_up, 1 - r.p_up), lead = R.filter(r => r.price !== r.open);
   return {minute, overall: agg(R), up: agg(R.filter(r => r.direction === 'UP')), down: agg(R.filter(r => r.direction === 'DOWN')), last50: agg(R.slice(0, 50)), last100: agg(R.slice(0, 100)), last500: agg(R.slice(0, 500)),
     confidence: [[.5, .55], [.55, .6], [.6, .7], [.7, .8], [.8, .9], [.9, 1.01]].map(([a, b]) => ({from: a, to: Math.min(b, 1), ...agg(R.filter(r => conf(r) >= a && conf(r) < b))})).filter(b => b.n),
     regimes: [...new Set(R.map(r => r.reg))].map(g => ({regime: g, ...agg(R.filter(r => r.reg === g))})).sort((a, b) => b.n - a.n),
     timing: Array.from({length: 15}, (_, m) => ({minute: m, ...agg(pick(m))})).filter(r => r.n), leader: lead.length ? {n: lead.length, acc: lead.filter(r => r.actual !== 'FLAT' && (r.price > r.open) === (r.actual === 'UP')).length / lead.length} : {n: 0},
     coverage: {candles: C.length, no_prediction: C.filter(c => c.result && !c.snaps[minute]).length}}; }
-G.CORE = {base, candle, regime, predict, groups, explain, trend, stats, WARM, clip};
+G.CORE = {EARLY, base, candle, regime, predict, groups, explain, trend, trendLog, stats, WARM, clip};
 })(globalThis);
 
 </script>
@@ -244,7 +253,7 @@ G.CORE = {base, candle, regime, predict, groups, explain, trend, stats, WARM, cl
 (() => {
 const M = JSON.parse(document.getElementById('model').textContent), BT = JSON.parse(document.getElementById('backtest').textContent), C = 900, WARM = CORE.WARM, now = () => Date.now() / 1000, fl = (x, k) => Math.floor(x / k) * k;
 const DEF = {neutral_bps: 0, min_prob: .5, v: 2, headline_minute: 5, source: 'coinbase', book: true, awake: true, ties: 'flat', sound: true,
-  notify: {setup: true, new_candle: false, strong_up: true, strong_down: true, major_change: false, flip: false, candle_close: false, feed_down: true, strong_threshold: .75, strong_min_remaining: 5, change_threshold: .2}};
+  notify: {early: true, trend: true, setup: true, new_candle: false, strong_up: true, strong_down: true, major_change: false, flip: false, candle_close: false, feed_down: true, strong_threshold: .75, strong_min_remaining: 5, change_threshold: .2}};
 const merge = (a, b) => { const o = {...a}; for (const k in b || {}) o[k] = b[k] && typeof b[k] === 'object' && !Array.isArray(b[k]) ? merge(a[k] || {}, b[k]) : b[k]; return o; };
 let cfg = {...DEF}, push = () => {}, S = null, epoch = 0, storageOK = true;
 
@@ -373,10 +382,14 @@ const last = L => { const s = L.snaps[cfg.headline_minute]; S.lastResult = {t0: 
 // ------------------------------------------------------------ prediction loop
 function ohlc(t0, t) { const ks = []; for (let m = t0; m <= fl(t, 60) && m < t0 + C; m += 60) ks.push(m); if (ks.slice(0, -1).some(m => !usable(m)) || (ks.length === 1 && !usable(t0))) return null;
   const b = ks.map(m => S.bars.get(m)).filter(Boolean); return b.length ? [b[0][0], Math.max(...b.map(x => x[1])), Math.min(...b.map(x => x[2])), b[b.length - 1][3]] : null; }
+// The call at the moment the candle opened, while the price is still near 50/50. Fixed for the whole candle.
+function early(bs, t0, t) { if (S.early?.t0 === t0) return; const f = bs.at(t0); if (!f) return; Object.assign(f, CORE.candle(1, 1, 1, 1, 15, f)); const r = CORE.predict(M, f); if (!r) return; const up = r.p > .5, q = Math.max(r.p, 1 - r.p);
+  S.early = {t0, side: up ? 'UP' : 'DOWN', p: q, strong: q >= CORE.EARLY}; if (S.early.strong && cfg.notify.early && t - t0 < 120) alertOnce(t0 + '-early', `Early call: ${S.early.side} ${Math.round(q * 100)}%`, 'Candle just opened. Only worth it at 53¢ or less.', up); }
 function problem(t) {
   if (!alive(t) || t - S.msgTs > 15) return navigator.onLine === false ? 'No internet connection.' : `Connecting to ${SRC[S.src].name}.`;
   if (S.price == null || t - S.tradeTs > (S.src === 'binance' ? 240 : 60)) return 'Waiting for the next trade.';
-  const end = fl(t, 60); if (S.end !== end) { S.base = null; S.end = end; let miss = 0; for (let m = end - 3600; m < end; m += 60) if (!usable(m)) miss++; const B = miss ? null : build(end - WARM * 60, end); if (B) S.base = CORE.base(B).at(end); if (!S.base) { S.end = 0; return /history/.test(S.why) && !S.ver.size ? S.why : miss ? `Catching up on ${miss} missed minutes.` : S.why; } S.why = 'Getting ready'; }
+  const end = fl(t, 60); if (S.end !== end) { S.base = null; S.end = end; let miss = 0; for (let m = end - 3600; m < end; m += 60) if (!usable(m)) miss++; const B = miss ? null : build(end - WARM * 60, end); if (B) { const bs = CORE.base(B); S.base = bs.at(end); early(bs, fl(t, C), t); if (S.base) { const had = S.tlog, L = S.tlog = CORE.trendLog(bs.at, end - 21600, end, had), u = L.turns[L.turns.length - 1], w = d => d > 0 ? 'UP' : d < 0 ? 'DOWN' : 'sideways';
+      if (had && u && u.from !== null && u.seen === end && cfg.notify.trend) alertOnce('turn-' + u.t, `Trend turned ${w(u.to)}`, `It was ${w(u.from)} before ${new Date(u.t * 1000).toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'})}`, u.to ? u.to > 0 : null); } } if (!S.base) { S.end = 0; return /history/.test(S.why) && !S.ver.size ? S.why : miss ? `Catching up on ${miss} missed minutes.` : S.why; } S.why = 'Getting ready'; }
   if (gaps(t).some(g => g.odd)) return 'Exchanges disagree on price. Waiting for them to line up.';
   return S.base ? null : S.why; }
 function step() {
@@ -392,7 +405,7 @@ function step() {
   if (!S.trail.length || t - S.trail[S.trail.length - 1][0] >= 10) S.trail.push([t, pu, p]);
   if (min > S.saved) { S.saved = min; if (t - t0 - min * 60 <= 10) { const id = key(t0), rec = mem.candles.get(id) || {t0, src: S.src, snaps: {}}; if (!rec.snaps[min] && !rec.result) { rec.snaps[min] = {p: pu, price: p, reg: S.cur.regime, sig, live: 1, flow: {...flow()}}; put('candles', id, rec); } } }
 }
-function view() { const t = now(), k = S.t0 != null && ohlc(S.t0, t); push({now: t, t0: S.t0, price: S.price, price_ts: S.tradeTs, fresh: alive(t) && t - S.msgTs < 15, polled: !S.connected && alive(t), auto: S.src !== cfg.source ? SRC[cfg.source].name : null, candle: k ? {open: k[0], high: k[1], low: k[2], close: k[3]} : null, prediction: S.cur || {}, trail: S.trail, first_p: S.first, flow: flow(), deriv: {funding_source: 'CoinGecko'}, last_result: S.lastResult,
+function view() { const t = now(), k = S.t0 != null && ohlc(S.t0, t); push({now: t, t0: S.t0, price: S.price, price_ts: S.tradeTs, fresh: alive(t) && t - S.msgTs < 15, polled: !S.connected && alive(t), auto: S.src !== cfg.source ? SRC[cfg.source].name : null, candle: k ? {open: k[0], high: k[1], low: k[2], close: k[3]} : null, prediction: S.cur || {}, early: S.early?.t0 === S.t0 ? S.early : null, tlog: S.tlog, trail: S.trail, first_p: S.first, flow: flow(), deriv: {funding_source: 'CoinGecko'}, last_result: S.lastResult,
   model: {version: M.meta.version}, primary: SRC[S.src].name, sources: [{name: SRC[S.src].name, connected: alive(t), error: S.err}, {name: ref.name + ' (price check)', connected: ref.up, error: 'Optional. Predictions work without it.'}], polls: {...S.polls, ...(storageOK ? {} : {'saving to this phone': {ok: false, error: 'Private browsing or full storage. The record will not be kept.'}})}, gaps: gaps(t)}); }
 
 // ------------------------------------------------------------ keep the screen on, resume, start
@@ -505,14 +518,19 @@ function live() {
      ${PH ? `<p class="small" style="margin:8px 0 0"><b>Fair price:</b> UP ${p99(p.p_up)}¢, DOWN ${100 - p99(p.p_up)}¢. <span class="dim">Paying more than that is a bad deal, even before fees.</span></p>` : ''}
      <p class="small" style="margin:10px 0 0"><b>${esc(p.confidence)} confidence${PH && p.confidence === 'Very low' ? ', close to a coin flip' : ''}.</b> <span class="dim">${sig ? '' : esc(p.reason) + '. '}${t ? `In testing, calls this strong at minute ${t.e} were right ${pct(t.acc)} of the time.` : ''}</span></p>`);
   trail(); cond(p, f); const T = p.trend, ic = d => d > 0 ? '<span class="up">▲ Up</span>' : d < 0 ? '<span class="down">▼ Down</span>' : '<span class="dim">Flat</span>';
-  $('#trend').innerHTML = T ? `<div class="card"><div class="row"><b>Trend</b><b class="${T.dir > 0 ? 'up' : T.dir < 0 ? 'down' : ''}">${T.label}</b></div><div class="frames">${T.frames.map(([n, d]) => `<div><span>${n}</span><b>${ic(d)}</b></div>`).join('')}</div>
-    ${T.setup ? `<div class="reason"><b><span>Setup: ${esc(T.setup.name)}</span><span class="${T.setup.side === 'UP' ? 'up' : 'down'}">${T.setup.side} ${pct(T.setup.rate)}</span></b><p>In testing, candles that opened after this closed ${T.setup.side} ${pct(T.setup.rate)} of the time (${T.setup.n.toLocaleString()} cases). Trends tended to turn back, not continue. This applies at the open; the main percentage already counts it.</p></div>` : ''}<div class="reason"><b>Patterns now</b>${T.patterns.length ? T.patterns.map(([n, d]) => `<p>${d > 0 ? '<span class="up">▲</span>' : d < 0 ? '<span class="down">▼</span>' : '•'} ${esc(n)}</p>`).join('') : '<p>No clear pattern.</p>'}</div></div>` : '';
+  const E = S.early; $('#trend').innerHTML = (E ? `<div class="card"><div class="row"><b>Early call</b><b class="${E.strong ? (E.side === 'UP' ? 'up' : 'down') : 'dim'}">${E.strong ? E.side + ' ' + p99(E.p) + '%' : 'Skip this one'}</b></div><p class="small dim" style="margin:6px 0 0">${E.strong ? `Made at the open and fixed. In testing, early calls this strong were right 55% (2025) and 58% (2026) of the time. After a typical fee you need a price of 53¢ or less to break even, so check the price first.` : `At the open it leaned ${E.side} only ${p99(E.p)}%. That is too close to a coin flip to act on.`}</p></div>` : '') + (T ? `<div class="card"><div class="row"><b>Trend</b><b class="${T.dir > 0 ? 'up' : T.dir < 0 ? 'down' : ''}">${T.label}</b></div><div class="frames">${T.frames.map(([n, d]) => `<div><span>${n}</span><b>${ic(d)}</b></div>`).join('')}</div>
+    ${T.setup ? `<div class="reason"><b><span>Setup: ${esc(T.setup.name)}</span><span class="${T.setup.side === 'UP' ? 'up' : 'down'}">${T.setup.side} ${pct(T.setup.rate)}</span></b><p>In testing, candles that opened after this closed ${T.setup.side} ${pct(T.setup.rate)} of the time (${T.setup.n.toLocaleString()} cases). Trends tended to turn back, not continue. This applies at the open; the main percentage already counts it.</p></div>` : ''}${tlog()}<div class="reason"><b>Patterns now</b>${T.patterns.length ? T.patterns.map(([n, d]) => `<p>${d > 0 ? '<span class="up">▲</span>' : d < 0 ? '<span class="down">▼</span>' : '•'} ${esc(n)}</p>`).join('') : '<p>No clear pattern.</p>'}</div></div>` : '');
   $('#why').innerHTML = x ? `<h2>Why</h2><div class="card"><p>${esc(x.headline)}</p></div>
     <h3>Supports ${p.direction}</h3><div class="card">${reasons(x.supports) || '<p class="dim">Nothing notable.</p>'}</div>
     <h3>Argues against it</h3><div class="card">${reasons(x.contradicts) || '<p class="dim">Nothing notable.</p>'}</div>
     <p class="dim small">Bars show how hard each item pushes the model. A rising trend can still push DOWN when, in past data, such moves tended to reverse.</p>
     <h3>Quick checks</h3><div class="card">${x.checks.map(k => `<div class="reason"><b>${esc(k.q)}</b><p>${esc(k.a)}</p></div>`).join('')}</div>${sources()}` : sources();
 }
+function tlog() { // six-hour trend strip and the turns in it
+  const L = S.tlog; if (!L || L.pts.length < 30) return ''; const a = L.pts[0][0], z = L.to, w = d => d > 0 ? ['up', '▲ Up'] : d < 0 ? ['down', '▼ Down'] : ['dim', 'Sideways'], seg = []; for (const [t, d] of L.pts) { const s = seg[seg.length - 1]; if (s && s.d === d) s.n++; else seg.push({d, n: 1}); }
+  const T = L.turns.filter(t => t.t >= a && t.from !== null).slice(-4).reverse(), now = w(L.cur), last = L.turns[L.turns.length - 1];
+  return `<div class="reason"><b><span>Past 6 hours</span><span class="small dim">${last && last.from !== null ? `${now[1]} since ${hm(last.t)}` : `${now[1]} the whole time`}</span></b><div class="strip" role="img" aria-label="Trend direction over the past six hours">${seg.map(s => `<i class="${s.d > 0 ? 'u' : s.d < 0 ? 'd' : ''}" style="flex:${s.n}"></i>`).join('')}</div><div class="row small dim"><span>${hm(a)}</span><span>${hm(z)}</span></div>
+    ${T.map(t => `<p>${hm(t.t)}: turned <span class="${w(t.to)[0]}">${w(t.to)[1]}</span> from ${w(t.from)[1].replace(/^. /, '').toLowerCase()}</p>`).join('')}<p class="small">A turn is listed once it holds for 10 minutes.</p></div>`; }
 const reasons = a => { const m = Math.max(...a.map(r => Math.abs(r.push)), .3); return a.map(r => `<div class="reason"><b><span>${esc(r.name)}</span><span class="push ${r.push > 0 ? 'up' : 'down'}"><i style="width:${8 + 44 * Math.abs(r.push) / m}px;background:currentColor"></i>${r.push > 0 ? 'UP' : 'DOWN'}</span></b><p>${esc(r.text)}</p></div>`).join(''); };
 function cond(p, f) {
   const na = 'Not available', m = p.momentum, v = p.volume, bs = f.buy_share_300, bi = f.book_imbalance, D = S.deriv || {};
@@ -589,7 +607,7 @@ async function record() {
   if (tab !== 'record') return;
   const o = st.overall, cell = a => a.n ? pct(a.acc, 1) : '–';
   $('#view').innerHTML = `<h1>Record</h1><p class="dim">One prediction per candle, taken at the same minute every time. Losses are never removed.${PH ? ' Candles that finished while the app was closed are worked out when you reopen it, using only prices known at that minute.' : ''}</p>
-   ${seg('rm', [[0, 'At open'], [3, '3 min in'], [5, '5 min in'], [10, '10 min in'], [13, '13 min in']], recMin)}${seg('rs', [['0', 'Every candle'], ['1', 'Signals only'], ...(PH ? [['2', 'Seen live']] : [])], recSig)}
+   ${seg('rm', [[0, 'At open'], [3, '3 min in'], [5, '5 min in'], [10, '10 min in'], [13, '13 min in']], recMin)}${seg('rs', [['0', 'Every candle'], ['1', 'Signals only'], ...(PH ? [['3', 'Early calls'], ['2', 'Seen live']] : [])], recSig)}
    <div class="card">${o.n ? `<div class="big">${pct(o.acc, 1)}</div><p class="dim small">${o.wins} right, ${o.losses} wrong. With this many candles the true rate is likely ${pct(o.ci[0])} to ${pct(o.ci[1])}.${st.leader.n ? ` Just picking the side price was on: ${pct(st.leader.acc, 1)}.` : ''}</p>
     <div class="trio"><div><span>UP calls</span><b>${cell(st.up)}</b></div><div><span>DOWN calls</span><b>${cell(st.down)}</b></div><div><span>Candles</span><b>${o.n}</b></div>
     <div><span>Last 50</span><b>${cell(st.last50)}</b></div><div><span>Last 100</span><b>${st.last100.n > 50 ? cell(st.last100) : '–'}</b></div><div><span>Last 500</span><b>${st.last500.n > 100 ? cell(st.last500) : '–'}</b></div>
@@ -604,7 +622,7 @@ async function record() {
      h.result ? `<span class="${h.result === 'UP' ? 'up' : h.result === 'DOWN' ? 'down' : ''}">${h.result}</span><div class="dim small nw">${Math.round(h.open).toLocaleString()} → ${Math.round(h.close).toLocaleString()}</div>` : '<span class="dim">ungraded</span>',
      h.correct == null ? '' : h.correct ? '<b class="up" aria-label="right">✓</b>' : '<b class="down" aria-label="wrong">✗</b>'])) : '<p class="dim">Nothing yet.</p>'}</div>`;
   if ($('#tm')) timing($('#tm'), st.timing);
-  onSeg('rm', v => { recMin = +v; record(); }); onSeg('rs', v => { recSig = +v; record(); });
+  onSeg('rm', v => { recMin = +v; if (recSig === 3 && recMin) recSig = 0; record(); }); onSeg('rs', v => { recSig = +v; if (recSig === 3) recMin = 0; record(); });
 }
 const tbl = (h, rows, us) => `<table><thead><tr>${h.map(x => `<th>${x}</th>`).join('')}</tr></thead><tbody>${rows.map((r, i) => `<tr class="${i === us ? 'us' : ''}">${r.map(c => `<td>${c}</td>`).join('')}</tr>`).join('')}</tbody></table>`;
 
@@ -640,7 +658,7 @@ async function settings() {
    <div class="card"><button class="btn alt" id="bk" style="margin-top:0">Back up everything</button><button class="btn alt" id="rb">Restore a backup</button><button class="btn alt" id="sv">Export record as a spreadsheet</button><input type="file" id="rf" accept=".json,application/json" hidden></div>
    <p class="dim small">Everything runs on this phone. iPhones pause web apps in the background, so there are no alerts while it is closed. The record lives in this app; deleting it from the Home Screen erases it, so back it up now and then.</p>` : `<h2>Notifications</h2><div class="card"><button class="btn" id="pn" style="margin-top:0">Turn on for this iPhone</button><button class="btn alt" id="pt">Send a test</button></div>
 `}
-   ${PH ? '<h2>Alerts while the app is open</h2>' : ''}<div class="card">${PH ? tg('setup', 'Trend setup at the open', 'Breakouts and long streaks') : ''}${tg('strong_up', 'Strong UP prediction')}${tg('strong_down', 'Strong DOWN prediction')}
+   ${PH ? '<h2>Alerts while the app is open</h2>' : ''}<div class="card">${PH ? tg('early', 'Early call at the open', 'Only when it is 56% or more') + tg('trend', 'Trend turns up or down', 'After it holds for 10 minutes') + tg('setup', 'Trend setup at the open', 'Breakouts and long streaks') : ''}${tg('strong_up', 'Strong UP prediction')}${tg('strong_down', 'Strong DOWN prediction')}
    ${sel('strong_threshold', 'Counts as strong at', 'Sent once per candle', [[.65, '65%'], [.7, '70%'], [.75, '75%'], [.8, '80%'], [.85, '85%'], [.9, '90%']], n.strong_threshold, 'n')}
    ${sel('strong_min_remaining', 'Only with at least', 'Late calls are easy but less useful', [[0, 'any time left'], [3, '3 min left'], [5, '5 min left'], [8, '8 min left'], [10, '10 min left']], n.strong_min_remaining, 'n')}
    ${tg('major_change', 'Major change in probability')}${sel('change_threshold', 'Counts as major at', 'Compared with the candle’s first reading', [[.1, '10 points'], [.15, '15 points'], [.2, '20 points'], [.3, '30 points']], n.change_threshold, 'n')}
