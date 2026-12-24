@@ -216,7 +216,10 @@ function trend(r) {
   if (r.h15_uw1 > .5 && r.h15_uw1 > 2 * Math.abs(r.h15_body1)) P.push(['Long upper wick: sellers pushed back on the last candle', -1]);
   if (!r.h15_breakout && r.res20 < .5) P.push(['Testing resistance at the 5-hour high', 0]); if (!r.h15_breakout && r.sup20 < .5) P.push(['Testing support at the 5-hour low', 0]);
   if (r.h15_rsi > 70) P.push(['Overbought on the 15-minute RSI', -1]); if (r.h15_rsi < 30) P.push(['Oversold on the 15-minute RSI', 1]);
-  return {label: s >= 3 ? 'Strong uptrend' : s >= 1 ? 'Leaning up' : s <= -3 ? 'Strong downtrend' : s <= -1 ? 'Leaning down' : 'Sideways', dir: sgn(s), frames: a, patterns: P};
+  // How often the next candle went the OTHER way, 2026 holdout, Bitstamp (2025 gave 55%, 56%, 54%)
+  const k = Math.abs(r.h15_streak), D = r.h15_breakout || (k >= 3 ? sgn(r.h15_streak) : 0), U = D > 0, side = U ? 'DOWN' : 'UP';
+  const setup = !D ? null : {side, ...(r.h15_breakout ? {name: U ? 'Breakout up' : 'Breakdown', rate: .58, n: 3349} : k >= 5 ? {name: `${k >= 6 ? '6+' : k} ${U ? 'green' : 'red'} candles in a row`, rate: .56, n: 1527} : {name: `${k} ${U ? 'green' : 'red'} candles in a row`, rate: .54, n: 6069})};
+  return {setup, label: s >= 3 ? 'Strong uptrend' : s >= 1 ? 'Leaning up' : s <= -3 ? 'Strong downtrend' : s <= -1 ? 'Leaning down' : 'Sideways', dir: sgn(s), frames: a, patterns: P};
 }
 
 // ------------------------------------------------------------------ track record
@@ -241,7 +244,7 @@ G.CORE = {base, candle, regime, predict, groups, explain, trend, stats, WARM, cl
 (() => {
 const M = JSON.parse(document.getElementById('model').textContent), BT = JSON.parse(document.getElementById('backtest').textContent), C = 900, WARM = CORE.WARM, now = () => Date.now() / 1000, fl = (x, k) => Math.floor(x / k) * k;
 const DEF = {neutral_bps: 0, min_prob: .5, v: 2, headline_minute: 5, source: 'coinbase', book: true, awake: true, ties: 'flat', sound: true,
-  notify: {new_candle: false, strong_up: true, strong_down: true, major_change: false, flip: false, candle_close: false, feed_down: true, strong_threshold: .75, strong_min_remaining: 5, change_threshold: .2}};
+  notify: {setup: true, new_candle: false, strong_up: true, strong_down: true, major_change: false, flip: false, candle_close: false, feed_down: true, strong_threshold: .75, strong_min_remaining: 5, change_threshold: .2}};
 const merge = (a, b) => { const o = {...a}; for (const k in b || {}) o[k] = b[k] && typeof b[k] === 'object' && !Array.isArray(b[k]) ? merge(a[k] || {}, b[k]) : b[k]; return o; };
 let cfg = {...DEF}, push = () => {}, S = null, epoch = 0, storageOK = true;
 
@@ -286,6 +289,7 @@ function beep(up) { if (!cfg.sound || !audio || audio.state !== 'running') retur
 function alertOnce(k, title, body, up = null) { if (sent.has(k)) return; sent.add(k); onAlert(title, body, up); beep(up); }
 function alerts(prev, c) { const N = cfg.notify, p = c.p_up, d = c.direction, q = Math.max(p, 1 - p), l = Math.floor(c.remaining), left = `BTC ${Math.round(c.price).toLocaleString()}, ${Math.floor(l / 60)}:${String(l % 60).padStart(2, '0')} left`, up = d === 'UP';
   if (c.signal && l >= N.strong_min_remaining * 60 && q >= N.strong_threshold && N['strong_' + d.toLowerCase()]) alertOnce(`${c.t0}-strong-${d}`, `Strong ${d} ${Math.min(99, Math.round(q * 100))}%`, left, up);
+  const u = S.cur.trend?.setup; if (N.setup && u && u.rate >= .56 && l > 720) alertOnce(`${c.t0}-setup`, `Trend setup: ${u.name}`, `Candles after this closed ${u.side} ${Math.round(u.rate * 100)}% of the time in testing`, u.side === 'UP');
   if (N.major_change && Math.abs(p - S.first) >= N.change_threshold) alertOnce(`${c.t0}-chg-${p > S.first}`, `UP chance ${Math.round(S.first * 100)}% → ${CORE.clip(Math.round(p * 100), 1, 99)}%`, left, p > S.first);
   if (N.flip && prev && prev !== d && q >= .55) alertOnce(`${c.t0}-flip-${d}`, `Prediction flipped to ${d}`, left, up); }
 
@@ -498,10 +502,11 @@ function live() {
     (p.p_up == null ? `<div class="pbar off"><i style="flex:1;border-radius:8px"></i></div><p>${esc(p.reason || 'Waiting for data')}</p>` :
     `<div class="pbar" role="img" aria-label="Up ${pct(p.p_up)}, down ${pct(1 - p.p_up)}"><i class="u" style="flex:0 1 ${p.p_up * 100}%"></i><i class="d" style="flex:1"></i></div>
      <div class="row plabel"><span class="up">UP ${p99(p.p_up)}%</span><span class="down">${100 - p99(p.p_up)}% DOWN</span></div>
+     ${PH ? `<p class="small" style="margin:8px 0 0"><b>Fair price:</b> UP ${p99(p.p_up)}¢, DOWN ${100 - p99(p.p_up)}¢. <span class="dim">Paying more than that is a bad deal, even before fees.</span></p>` : ''}
      <p class="small" style="margin:10px 0 0"><b>${esc(p.confidence)} confidence${PH && p.confidence === 'Very low' ? ', close to a coin flip' : ''}.</b> <span class="dim">${sig ? '' : esc(p.reason) + '. '}${t ? `In testing, calls this strong at minute ${t.e} were right ${pct(t.acc)} of the time.` : ''}</span></p>`);
   trail(); cond(p, f); const T = p.trend, ic = d => d > 0 ? '<span class="up">▲ Up</span>' : d < 0 ? '<span class="down">▼ Down</span>' : '<span class="dim">Flat</span>';
   $('#trend').innerHTML = T ? `<div class="card"><div class="row"><b>Trend</b><b class="${T.dir > 0 ? 'up' : T.dir < 0 ? 'down' : ''}">${T.label}</b></div><div class="frames">${T.frames.map(([n, d]) => `<div><span>${n}</span><b>${ic(d)}</b></div>`).join('')}</div>
-    <div class="reason"><b>Patterns now</b>${T.patterns.length ? T.patterns.map(([n, d]) => `<p>${d > 0 ? '<span class="up">▲</span>' : d < 0 ? '<span class="down">▼</span>' : '•'} ${esc(n)}</p>`).join('') : '<p>No clear pattern.</p>'}</div></div>` : '';
+    ${T.setup ? `<div class="reason"><b><span>Setup: ${esc(T.setup.name)}</span><span class="${T.setup.side === 'UP' ? 'up' : 'down'}">${T.setup.side} ${pct(T.setup.rate)}</span></b><p>In testing, candles that opened after this closed ${T.setup.side} ${pct(T.setup.rate)} of the time (${T.setup.n.toLocaleString()} cases). Trends tended to turn back, not continue. This applies at the open; the main percentage already counts it.</p></div>` : ''}<div class="reason"><b>Patterns now</b>${T.patterns.length ? T.patterns.map(([n, d]) => `<p>${d > 0 ? '<span class="up">▲</span>' : d < 0 ? '<span class="down">▼</span>' : '•'} ${esc(n)}</p>`).join('') : '<p>No clear pattern.</p>'}</div></div>` : '';
   $('#why').innerHTML = x ? `<h2>Why</h2><div class="card"><p>${esc(x.headline)}</p></div>
     <h3>Supports ${p.direction}</h3><div class="card">${reasons(x.supports) || '<p class="dim">Nothing notable.</p>'}</div>
     <h3>Argues against it</h3><div class="card">${reasons(x.contradicts) || '<p class="dim">Nothing notable.</p>'}</div>
@@ -635,7 +640,7 @@ async function settings() {
    <div class="card"><button class="btn alt" id="bk" style="margin-top:0">Back up everything</button><button class="btn alt" id="rb">Restore a backup</button><button class="btn alt" id="sv">Export record as a spreadsheet</button><input type="file" id="rf" accept=".json,application/json" hidden></div>
    <p class="dim small">Everything runs on this phone. iPhones pause web apps in the background, so there are no alerts while it is closed. The record lives in this app; deleting it from the Home Screen erases it, so back it up now and then.</p>` : `<h2>Notifications</h2><div class="card"><button class="btn" id="pn" style="margin-top:0">Turn on for this iPhone</button><button class="btn alt" id="pt">Send a test</button></div>
 `}
-   ${PH ? '<h2>Alerts while the app is open</h2>' : ''}<div class="card">${tg('strong_up', 'Strong UP prediction')}${tg('strong_down', 'Strong DOWN prediction')}
+   ${PH ? '<h2>Alerts while the app is open</h2>' : ''}<div class="card">${PH ? tg('setup', 'Trend setup at the open', 'Breakouts and long streaks') : ''}${tg('strong_up', 'Strong UP prediction')}${tg('strong_down', 'Strong DOWN prediction')}
    ${sel('strong_threshold', 'Counts as strong at', 'Sent once per candle', [[.65, '65%'], [.7, '70%'], [.75, '75%'], [.8, '80%'], [.85, '85%'], [.9, '90%']], n.strong_threshold, 'n')}
    ${sel('strong_min_remaining', 'Only with at least', 'Late calls are easy but less useful', [[0, 'any time left'], [3, '3 min left'], [5, '5 min left'], [8, '8 min left'], [10, '10 min left']], n.strong_min_remaining, 'n')}
    ${tg('major_change', 'Major change in probability')}${sel('change_threshold', 'Counts as major at', 'Compared with the candle’s first reading', [[.1, '10 points'], [.15, '15 points'], [.2, '20 points'], [.3, '30 points']], n.change_threshold, 'n')}
