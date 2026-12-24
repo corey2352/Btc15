@@ -61,6 +61,8 @@ select,input[type=password]{font:inherit;color:var(--ink);background:var(--track
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
 .nw{white-space:nowrap}
 #toast{position:fixed;top:calc(env(safe-area-inset-top) + 10px);left:16px;right:16px;max-width:528px;margin:0 auto;background:var(--ink);color:var(--bg);border-radius:14px;padding:12px 16px;z-index:9;font-size:15px}#toast b{display:block;font-size:17px}
+.frames{display:grid;grid-template-columns:1fr 1fr;gap:10px 14px;margin:12px 0}.frames span{font-size:13px}.frames div>span{display:block;color:var(--dim)}.frames b,.frames b span{font-size:16px}
+.frames b .up{color:var(--up)}.frames b .down{color:var(--down)}
 </style>
 </head>
 <body>
@@ -203,6 +205,20 @@ function explain(M, p, r, flow) {
     {q: 'Is a reversal developing?', a: rev ? `Possibly: price is ${mv > 0 ? 'up' : 'down'} on the candle but has moved the other way for 3 minutes.` : 'No clear sign of one.'}]};
 }
 
+// Trend and pattern reading, straight from the same inputs the model uses
+function trend(r) {
+  const d = (v, k) => v > k ? 1 : v < -k ? -1 : 0, a = [['Last 5 minutes', d(r.mom5, .6)], ['Past hour or two', d(r.h5_ema20, .4)], ['Past few hours', d(r.h15_ema20, .4)], ['Past two days', d(r.h15_ema200, 1)]], s = a[1][1] + a[2][1] + a[3][1], P = [];
+  if (r.h15_breakout) P.push([r.h15_breakout > 0 ? 'Breakout above its 5-hour range' : 'Breakdown below its 5-hour range', r.h15_breakout]);
+  else if (r.h15_failbreak) P.push([r.h15_failbreak > 0 ? 'Failed breakdown: sellers could not hold it under the range' : 'Failed breakout: buyers could not hold it over the range', r.h15_failbreak]);
+  if (Math.abs(r.h15_streak) >= 3) P.push([`${Math.abs(r.h15_streak)}${Math.abs(r.h15_streak) >= 6 ? ' or more' : ''} ${r.h15_streak > 0 ? 'green' : 'red'} candles in a row`, sgn(r.h15_streak)]);
+  if (r.h15_engulf) P.push([`${r.h15_engulf > 0 ? 'Bullish' : 'Bearish'} engulfing candle just closed`, r.h15_engulf]);
+  if (r.h15_lw1 > .5 && r.h15_lw1 > 2 * Math.abs(r.h15_body1)) P.push(['Long lower wick: buyers pushed back on the last candle', 1]);
+  if (r.h15_uw1 > .5 && r.h15_uw1 > 2 * Math.abs(r.h15_body1)) P.push(['Long upper wick: sellers pushed back on the last candle', -1]);
+  if (!r.h15_breakout && r.res20 < .5) P.push(['Testing resistance at the 5-hour high', 0]); if (!r.h15_breakout && r.sup20 < .5) P.push(['Testing support at the 5-hour low', 0]);
+  if (r.h15_rsi > 70) P.push(['Overbought on the 15-minute RSI', -1]); if (r.h15_rsi < 30) P.push(['Oversold on the 15-minute RSI', 1]);
+  return {label: s >= 3 ? 'Strong uptrend' : s >= 1 ? 'Leaning up' : s <= -3 ? 'Strong downtrend' : s <= -1 ? 'Leaning down' : 'Sideways', dir: sgn(s), frames: a, patterns: P};
+}
+
 // ------------------------------------------------------------------ track record
 function agg(R) { const n = R.length; if (!n) return {n: 0}; const k = R.filter(r => r.correct).length, z = 1.96, p = k / n, d = 1 + z * z / n, c = p + z * z / (2 * n), h = z * Math.sqrt(p * (1 - p) / n + z * z / (4 * n * n));
   const o = {n, wins: k, losses: n - k, acc: p, ci: [(c - h) / d, (c + h) / d]}, N = R.filter(r => r.actual !== 'FLAT');
@@ -215,7 +231,7 @@ function stats(C, minute, mode) { // C: graded candles newest first; mode 0 all,
     regimes: [...new Set(R.map(r => r.reg))].map(g => ({regime: g, ...agg(R.filter(r => r.reg === g))})).sort((a, b) => b.n - a.n),
     timing: Array.from({length: 15}, (_, m) => ({minute: m, ...agg(pick(m))})).filter(r => r.n), leader: lead.length ? {n: lead.length, acc: lead.filter(r => r.actual !== 'FLAT' && (r.price > r.open) === (r.actual === 'UP')).length / lead.length} : {n: 0},
     coverage: {candles: C.length, no_prediction: C.filter(c => c.result && !c.snaps[minute]).length}}; }
-G.CORE = {base, candle, regime, predict, groups, explain, stats, WARM, clip};
+G.CORE = {base, candle, regime, predict, groups, explain, trend, stats, WARM, clip};
 })(globalThis);
 
 </script>
@@ -224,7 +240,7 @@ G.CORE = {base, candle, regime, predict, groups, explain, stats, WARM, clip};
 /* Runs everything on the iPhone: exchange connection, model, record keeping. */
 (() => {
 const M = JSON.parse(document.getElementById('model').textContent), BT = JSON.parse(document.getElementById('backtest').textContent), C = 900, WARM = CORE.WARM, now = () => Date.now() / 1000, fl = (x, k) => Math.floor(x / k) * k;
-const DEF = {neutral_bps: 0, min_prob: .55, headline_minute: 5, source: 'coinbase', book: true, awake: true, ties: 'flat', sound: true,
+const DEF = {neutral_bps: 0, min_prob: .5, v: 2, headline_minute: 5, source: 'coinbase', book: true, awake: true, ties: 'flat', sound: true,
   notify: {new_candle: false, strong_up: true, strong_down: true, major_change: false, flip: false, candle_close: false, feed_down: true, strong_threshold: .75, strong_min_remaining: 5, change_threshold: .2}};
 const merge = (a, b) => { const o = {...a}; for (const k in b || {}) o[k] = b[k] && typeof b[k] === 'object' && !Array.isArray(b[k]) ? merge(a[k] || {}, b[k]) : b[k]; return o; };
 let cfg = {...DEF}, push = () => {}, S = null, epoch = 0, storageOK = true;
@@ -236,9 +252,10 @@ const put = (s, k, v) => new Promise(ok => { mem[s].set(k, v); if (!db) return o
 const load = s => new Promise(ok => { const m = mem[s], q = db.transaction(s).objectStore(s).openCursor(); q.onsuccess = () => { const c = q.result; if (!c) return ok(); m.set(c.key, c.value); c.continue(); }; q.onerror = ok; });
 
 // ------------------------------------------------------------ market state for one exchange
-function fresh(src) { return {src, bars: new Map(), ver: new Set(), price: null, tradeTs: 0, msgTs: 0, connected: false, since: null, err: null, flow: [], bids: new Map(), asks: new Map(), bookTs: 0, seq: null,
+function fresh(src) { return {src, bars: new Map(), ver: new Set(), ok: new Set(), price: null, tradeTs: 0, msgTs: 0, connected: false, since: null, err: null, flow: [], bids: new Map(), asks: new Map(), bookTs: 0, seq: null,
   base: null, end: 0, why: 'Loading price history', cur: null, t0: null, trail: [], first: null, saved: -1, last: 0, lastP: null, hist: null, other: null, polls: {}, full: null, lastResult: null}; }
-const clean = m => S.ver.has(m) || (S.connected && S.since <= m);
+const clean = m => S.ver.has(m) || (S.connected && S.since != null && S.since <= m);
+const usable = m => clean(m) || S.ok.has(m); // ok = came from the exchange's record moments ago; fine to predict with, never to grade with
 function trade(p, q, buy, ts) {
   if (!(p > 0)) return; S.price = p; S.tradeTs = now(); const m = fl(ts, 60), b = S.bars.get(m);
   if (!S.ver.has(m)) { if (b) { b[1] = Math.max(b[1], p); b[2] = Math.min(b[2], p); b[3] = p; b[4] += q; } else S.bars.set(m, [p, p, p, p, q]); }
@@ -310,18 +327,25 @@ async function sync() { // download the exchange's own 1-minute record for every
     const {t, start} = want(), jobs = [];
     for (let e = t + 60; e > start;) { while (e > start && s.ver.has(e - 60)) e -= 60; if (e <= start) break; let a = e; while (a > start && a > e - 300 * 60 && !s.ver.has(a - 60)) a -= 60; jobs.push([a, e]); e = a; }
     const total = jobs.length; let done = 0;
-    const work = async () => { for (let j; (j = jobs.shift()) && me === epoch;) { let r, n = 0; for (;;) try { r = await rest(...j); break; } catch (e) { if (++n > 3) throw e; await nap(700 * 2 ** n); }
+    const work = async () => { for (let j; (j = jobs.shift()) && me === epoch;) { let r, n = 0; for (;;) try { r = await rest(...j); break; } catch (e) { if (++n > (s.ver.size ? 3 : 1)) throw e; await nap(700 * 2 ** n); }
       if (me !== epoch) return; const edge = fl(now(), 60);
       for (const [m, o, h, l, c, v] of r) { if (m < edge) { s.bars.set(m, [o, h, l, c, v]); s.ver.add(m); }
-        else { const b = s.bars.get(m); if (!clean(m)) { s.bars.set(m, b ? [o, Math.max(h, b[1]), Math.min(l, b[2]), b[3], v] : [o, h, l, c, v]); s.seed = m; if (s.price == null) s.price = c; } } }
+        else { const b = s.bars.get(m); if (!clean(m)) { s.bars.set(m, b ? [o, Math.max(h, b[1]), Math.min(l, b[2]), b[3], v] : [o, h, l, c, v]); s.ok.add(m); if (s.price == null) s.price = c; } } }
       if (r.length) { const last = Math.min(r[r.length - 1][0], edge - 60); for (let m = j[0]; m <= last; m += 60) s.ver.add(m); } // minutes it leaves out had no trades
       done++; if (total > 2) s.why = `Downloading price history: ${Math.round(done / total * 100)}%`; await nap(120); } };
     await Promise.all([work(), work(), work()]);
     if (me !== epoch) return; s.polls = {}; s.base = null; s.end = 0; await grade();
     if (now() - saveAt > 300 || total > 2) { saveAt = now(); const k = [...s.ver].filter(m => m >= fl(now(), 60) - (WARM + 60) * 60 && s.bars.has(m)).sort((a, b) => a - b), A = new Float64Array(k.length * 6); k.forEach((m, i) => A.set([m, ...s.bars.get(m)], i * 6)); put('kv', 'bars-' + s.src, A); }
-  } catch (e) { if (me === epoch) { s.polls = {'price history': {ok: false, error: navigator.onLine === false ? 'No internet connection' : `${SRC[s.src].name}: ${e.message}. If this keeps happening, switch “Prices from” in Settings.`}}; s.why = 'Could not download price history. Retrying.'; setTimeout(sync, 8000); } }
-  finally { syncing = false; if (again) { again = false; sync(); } }
+  } catch (e) { if (me === epoch) { s.polls = {'price history': {ok: false, error: navigator.onLine === false ? 'No internet connection' : `${SRC[s.src].name}: ${e.message}. If this keeps happening, switch “Prices from” in Settings.`}}; s.why = 'Could not download price history. Retrying.';
+      if (!s.ver.size && ++s.fails >= 2) { syncing = false; again = false; use(s.src === 'coinbase' ? 'binance' : 'coinbase'); } else setTimeout(() => { if (me === epoch) sync(); }, 5000); } }
+  finally { if (me === epoch) syncing = false; if (me === epoch && again) { again = false; sync(); } }
 }
+// Backup when the live stream is blocked: ask for the current minute every few seconds instead
+let polling = false;
+async function poll() { const s = S, me = epoch, t = now(); if (polling || !s || document.hidden || s.connected || t - s.began < 6 || (t - (s.pollAt || 0) < 4 && fl(t, 60) === fl(s.pollAt, 60))) return; polling = true; s.pollAt = t;
+  try { const m = fl(t, 60), r = await rest(m - 120, m + 60); if (me !== epoch || s.connected) return; const L = r[r.length - 1]; if (!L) return;
+    for (const [q, o, h, l, c, v] of r) if (!s.ver.has(q)) s.bars.set(q, [o, h, l, c, v]); for (const x of r) s.ok.add(x[0]); s.price = L[4]; s.msgTs = s.tradeTs = s.pollOk = now(); } catch {} finally { polling = false; } }
+const alive = t => S.connected || t - (S.pollOk || 0) < 15;
 function build(a, end) { // contiguous completed minutes; no-trade minutes carry the price with zero volume
   let m = a; while (m < end && !S.bars.has(m)) m += 60; const n = (end - m) / 60, B = {t: m, n}; if (n < WARM * .98) return null; for (const k of 'ohlcv') B[k] = new Float64Array(n);
   let p = 0; for (let i = 0; i < n; i++, m += 60) { const b = S.bars.get(m); if (b) { p = b[3]; [B.o[i], B.h[i], B.l[i], B.c[i], B.v[i]] = b; } else B.o[i] = B.h[i] = B.l[i] = B.c[i] = p; } return B; }
@@ -343,12 +367,12 @@ async function grade() { // close finished candles; work out predictions for min
 const last = L => { const s = L.snaps[cfg.headline_minute]; S.lastResult = {t0: L.t0, result: L.result, open: L.open, close: L.close, correct: s ? (s.p > .5 ? 'UP' : 'DOWN') === L.result : null}; };
 
 // ------------------------------------------------------------ prediction loop
-function ohlc(t0, t) { const ks = []; for (let m = t0; m <= fl(t, 60) && m < t0 + C; m += 60) ks.push(m); if (ks.slice(0, -1).some(m => !clean(m)) || (ks.length === 1 && !clean(t0) && S.seed !== t0)) return null;
+function ohlc(t0, t) { const ks = []; for (let m = t0; m <= fl(t, 60) && m < t0 + C; m += 60) ks.push(m); if (ks.slice(0, -1).some(m => !usable(m)) || (ks.length === 1 && !usable(t0))) return null;
   const b = ks.map(m => S.bars.get(m)).filter(Boolean); return b.length ? [b[0][0], Math.max(...b.map(x => x[1])), Math.min(...b.map(x => x[2])), b[b.length - 1][3]] : null; }
 function problem(t) {
-  if (!S.connected || t - S.msgTs > 12) return navigator.onLine === false ? 'No internet connection.' : `Connecting to ${SRC[S.src].name}.`;
-  if (S.price == null || t - S.tradeTs > 60) return 'Waiting for the next trade.';
-  const end = fl(t, 60); if (S.end !== end) { S.base = null; S.end = end; let miss = 0; for (let m = end - 3600; m < end; m += 60) if (!clean(m)) miss++; const B = miss ? null : build(end - WARM * 60, end); if (B) S.base = CORE.base(B).at(end); if (!S.base) { S.end = 0; return /history/.test(S.why) && !S.ver.size ? S.why : miss ? `Catching up on ${miss} missed minutes.` : S.why; } S.why = 'Getting ready'; }
+  if (!alive(t) || t - S.msgTs > 15) return navigator.onLine === false ? 'No internet connection.' : `Connecting to ${SRC[S.src].name}.`;
+  if (S.price == null || t - S.tradeTs > (S.src === 'binance' ? 240 : 60)) return 'Waiting for the next trade.';
+  const end = fl(t, 60); if (S.end !== end) { S.base = null; S.end = end; let miss = 0; for (let m = end - 3600; m < end; m += 60) if (!usable(m)) miss++; const B = miss ? null : build(end - WARM * 60, end); if (B) S.base = CORE.base(B).at(end); if (!S.base) { S.end = 0; return /history/.test(S.why) && !S.ver.size ? S.why : miss ? `Catching up on ${miss} missed minutes.` : S.why; } S.why = 'Getting ready'; }
   if (gaps(t).some(g => g.odd)) return 'Exchanges disagree on price. Waiting for them to line up.';
   return S.base ? null : S.why; }
 function step() {
@@ -359,18 +383,18 @@ function step() {
   const [o, h, l, p] = k; if (S.cur && !S.cur.blocked && min <= S.saved && !(t - S.last >= 1 && (S.lastP == null || Math.abs(p / S.lastP - 1) > .15 * S.base.sig)) && t - S.last < 10) return;
   const f = {...S.base}; Object.assign(f, CORE.candle(o, Math.max(h, p), Math.min(l, p), p, (t0 + C - t) / 60, f)); const r = CORE.predict(M, f); if (!r) return;
   const pu = CORE.clip(r.p, .005, .995), c = Math.max(pu, 1 - pu), sig = c >= cfg.min_prob; const was = S.cur && !S.cur.blocked ? S.cur.direction : null; f.move_pct = (p / o - 1) * 100; S.last = t; S.lastP = p; S.first ??= pu;
-  S.cur = {ts: t, t0, remaining: t0 + C - t, open: o, price: p, p_up: pu, direction: pu > .5 ? 'UP' : 'DOWN', signal: sig, reason: sig ? null : 'Too close to call', confidence: c < .55 ? 'Very low' : c < .65 ? 'Low' : c < .8 ? 'Moderate' : 'High', regime: CORE.regime(f), momentum: f.mom5, volume: f.vol_5, explain: CORE.explain(M, pu, f, flow())};
+  S.cur = {ts: t, t0, remaining: t0 + C - t, open: o, price: p, p_up: pu, direction: pu > .5 ? 'UP' : 'DOWN', signal: sig, reason: sig ? null : 'Too close to call', confidence: c < .55 ? 'Very low' : c < .65 ? 'Low' : c < .8 ? 'Moderate' : 'High', regime: CORE.regime(f), momentum: f.mom5, volume: f.vol_5, explain: CORE.explain(M, pu, f, flow()), trend: CORE.trend(f)};
   alerts(was, S.cur);
   if (!S.trail.length || t - S.trail[S.trail.length - 1][0] >= 10) S.trail.push([t, pu, p]);
   if (min > S.saved) { S.saved = min; if (t - t0 - min * 60 <= 10) { const id = key(t0), rec = mem.candles.get(id) || {t0, src: S.src, snaps: {}}; if (!rec.snaps[min] && !rec.result) { rec.snaps[min] = {p: pu, price: p, reg: S.cur.regime, sig, live: 1, flow: {...flow()}}; put('candles', id, rec); } } }
 }
-function view() { const t = now(), k = S.t0 != null && ohlc(S.t0, t); push({now: t, t0: S.t0, price: S.price, price_ts: S.tradeTs, fresh: S.connected && t - S.msgTs < 12, candle: k ? {open: k[0], high: k[1], low: k[2], close: k[3]} : null, prediction: S.cur || {}, trail: S.trail, first_p: S.first, flow: flow(), deriv: {funding_source: 'CoinGecko'}, last_result: S.lastResult,
-  model: {version: M.meta.version}, primary: SRC[S.src].name, sources: [{name: SRC[S.src].name, connected: S.connected, error: S.err}, {name: ref.name + ' (price check)', connected: ref.up, error: 'Optional. Predictions work without it.'}], polls: {...S.polls, ...(storageOK ? {} : {'saving to this phone': {ok: false, error: 'Private browsing or full storage. The record will not be kept.'}})}, gaps: gaps(t)}); }
+function view() { const t = now(), k = S.t0 != null && ohlc(S.t0, t); push({now: t, t0: S.t0, price: S.price, price_ts: S.tradeTs, fresh: alive(t) && t - S.msgTs < 15, polled: !S.connected && alive(t), auto: S.src !== cfg.source ? SRC[cfg.source].name : null, candle: k ? {open: k[0], high: k[1], low: k[2], close: k[3]} : null, prediction: S.cur || {}, trail: S.trail, first_p: S.first, flow: flow(), deriv: {funding_source: 'CoinGecko'}, last_result: S.lastResult,
+  model: {version: M.meta.version}, primary: SRC[S.src].name, sources: [{name: SRC[S.src].name, connected: alive(t), error: S.err}, {name: ref.name + ' (price check)', connected: ref.up, error: 'Optional. Predictions work without it.'}], polls: {...S.polls, ...(storageOK ? {} : {'saving to this phone': {ok: false, error: 'Private browsing or full storage. The record will not be kept.'}})}, gaps: gaps(t)}); }
 
 // ------------------------------------------------------------ keep the screen on, resume, start
 let lock; const awake = async () => { try { if (cfg.awake && !document.hidden) lock = await navigator.wakeLock?.request('screen'); else { await lock?.release(); lock = null; } } catch {} };
 function resume() { if (!S) return; const t = now(); if (!S.connected || t - S.msgTs > 5) { delay = 1; dial(); dial2(); } sync(); awake(); if (t - D.ts > 300) gecko(); }
-async function use(src) { epoch++; S = fresh(src); good = 0; const A = mem.kv.get('bars-' + src); if (A) for (let i = 0; i < A.length; i += 6) { S.bars.set(A[i], [...A.subarray(i + 1, i + 6)]); S.ver.add(A[i]); }
+async function use(src) { epoch++; S = fresh(src); S.began = now(); S.fails = 0; good = 0; const A = mem.kv.get('bars-' + src); if (A) for (let i = 0; i < A.length; i += 6) { S.bars.set(A[i], [...A.subarray(i + 1, i + 6)]); S.ver.add(A[i]); }
   if (A && A.length) { const lo = A[0], hi = A[A.length - 6]; for (let m = lo; m <= hi; m += 60) if (!S.ver.has(m)) S.ver.add(m); }
   const G = [...mem.candles.values()].filter(c => c.src === src && c.result).sort((a, b) => b.t0 - a.t0)[0]; if (G) last(G); syncing = false; dial(); dial2(); sync(); }
 document.addEventListener('visibilitychange', () => { if (!document.hidden) resume(); }); addEventListener('online', resume);
@@ -378,8 +402,8 @@ const list = () => [...mem.candles.values()].filter(c => c.src === S.src && c.re
 window.LOCAL = {live: true, label: '',
   onAlert(f) { onAlert = f; },
   async play(fn) { push = fn; try { db = await open(); await Promise.all([load('kv'), load('candles')]); navigator.storage?.persist?.(); } catch { storageOK = false; }
-    cfg = merge(DEF, mem.kv.get('settings')); gecko(); setInterval(() => { if (!document.hidden) gecko(); }, 300000); await use(cfg.source); awake(); let lm = 0;
-    setInterval(() => { try { step(); view(); } catch (e) { console.error(e); } const t = now(), m = fl(t, 60); if (m !== lm && t - m >= 3) { lm = m; for (const k of S.bars.keys()) if (k < m - 9 * 86400 - WARM * 60) { S.bars.delete(k); S.ver.delete(k); } sync(); } if (ws?.drop && S.connected && t - S.msgTs > 20) { ws.drop('No data for 20 seconds'); if (cfg.notify.feed_down) alertOnce('down-' + fl(t, 1800), 'Price feed interrupted', 'Predictions pause until it is back.'); } }, 500); },
+    const old = mem.kv.get('settings'); cfg = merge(DEF, old); if (old && !old.v) cfg.min_prob = .5; gecko(); setInterval(() => { if (!document.hidden) gecko(); }, 300000); await use(cfg.source); awake(); let lm = 0;
+    setInterval(() => { poll(); try { step(); view(); } catch (e) { console.error(e); } const t = now(), m = fl(t, 60); if (m !== lm && t - m >= 3) { lm = m; for (const k of S.bars.keys()) if (k < m - 9 * 86400 - WARM * 60) { S.bars.delete(k); S.ver.delete(k); } sync(); } if (ws?.drop && S.connected && t - S.msgTs > 20) { ws.drop('No data for 20 seconds'); if (cfg.notify.feed_down) alertOnce('down-' + fl(t, 1800), 'Price feed interrupted', 'Predictions pause until it is back.'); } }, 500); },
   async api(path, m, b) { const u = new URL(path, 'http://x/'), q = u.searchParams, k = u.pathname.slice(1), min = +(q.get('minute') ?? cfg.headline_minute);
     if (k === 'backtest') return BT; if (!S) return cfg;
     if (k === 'settings') { if (m === 'PUT') { const old = cfg; cfg = merge(cfg, b); await put('kv', 'settings', cfg); if (cfg.source !== old.source) use(cfg.source); else if (cfg.book !== old.book) dial(); if (cfg.awake !== old.awake) awake(); } return cfg; }
@@ -456,26 +480,28 @@ function shell() {
   <div class="row"><div class="price" id="px"></div><div style="text-align:right"><div class="clock" id="cd"></div><div class="dim small">to close</div></div></div>
   <div class="small" id="chg"></div><section id="hero" class="hero" aria-live="polite"></section>
   <div class="card"><div class="row small"><b>UP chance during this candle</b><span class="dim" id="rng"></span></div><div id="trail"></div></div>
-  <div id="cond" class="facts"></div><div id="why"></div>`;
+  <div id="trend"></div><div id="cond" class="facts"></div><div id="why"></div>`;
 }
 function countdown() { if (tab !== 'live' || !S || !$('#cd')) return; const l = Math.max(0, Math.ceil(S.t0 + 900 - now())); $('#cd').textContent = `${l / 60 | 0}:${String(l % 60).padStart(2, '0')}`; }
 function live() {
   if (!S) { $('#view').innerHTML = `<p class="dim" style="margin-top:40vh;text-align:center">Connecting…</p>`; return; }
   if (!$('#hero')) shell();
   const p = S.prediction || {}, c = S.candle, f = S.flow || {}, x = p.explain, age = now() - (S.price_ts || 0);
-  $('#st').innerHTML = `<span class="dot ${S.fresh ? '' : 'bad'}"></span>${R && !PH ? 'Recorded data' : S.fresh ? 'Live from ' + esc(S.primary[0].toUpperCase() + S.primary.slice(1)) : 'Price is ' + (S.price ? Math.round(age) + 's old' : 'unavailable')}`;
+  $('#st').innerHTML = `<span class="dot ${S.fresh ? '' : 'bad'}"></span>${R && !PH ? 'Recorded data' : S.fresh ? (S.polled ? 'Updating every few seconds from ' : 'Live from ') + esc(S.primary[0].toUpperCase() + S.primary.slice(1)) : 'Price is ' + (S.price ? Math.round(age) + 's old' : 'unavailable')}`;
   $('#upd').textContent = p.ts ? 'Calculated ' + hms(p.ts) : '';
   $('#px').textContent = usd(S.price); countdown();
   const mv = c ? S.price / c.open - 1 : null;
   $('#chg').innerHTML = c ? `<span class="${mv > 0 ? 'up' : mv < 0 ? 'down' : 'dim'}">${mv > 0 ? '▲' : mv < 0 ? '▼' : ''} ${usd(Math.abs(S.price - c.open), 2)} (${Math.abs(mv * 100).toFixed(2)}%)</span> <span class="dim">since the ${hm(S.t0)} open at ${usd(c.open, 2)}</span>` : `<span class="dim">${hm(S.t0)} candle</span>`;
   const h = $('#hero'), sig = p.signal && p.direction; h.className = 'hero ' + (sig ? p.direction : '');
   const t = p.p_up != null && tested(p.p_up, p.remaining);
-  h.innerHTML = `<div class="call ${sig ? (p.direction === 'UP' ? 'up' : 'down') : 'none'}">${sig ? arrow(p.direction) + p.direction : 'NO SIGNAL'}</div>` +
+  h.innerHTML = `<div class="call ${sig ? (p.direction === 'UP' ? 'up' : 'down') : 'none'}">${sig ? arrow(p.direction) + p.direction : PH && p.p_up == null ? 'Getting data…' : 'NO SIGNAL'}</div>` +
     (p.p_up == null ? `<div class="pbar off"><i style="flex:1;border-radius:8px"></i></div><p>${esc(p.reason || 'Waiting for data')}</p>` :
     `<div class="pbar" role="img" aria-label="Up ${pct(p.p_up)}, down ${pct(1 - p.p_up)}"><i class="u" style="flex:0 1 ${p.p_up * 100}%"></i><i class="d" style="flex:1"></i></div>
      <div class="row plabel"><span class="up">UP ${p99(p.p_up)}%</span><span class="down">${100 - p99(p.p_up)}% DOWN</span></div>
-     <p class="small" style="margin:10px 0 0"><b>${esc(p.confidence)} confidence.</b> <span class="dim">${sig ? '' : esc(p.reason) + '. '}${t ? `In testing, calls this strong at minute ${t.e} were right ${pct(t.acc)} of the time.` : ''}</span></p>`);
-  trail(); cond(p, f);
+     <p class="small" style="margin:10px 0 0"><b>${esc(p.confidence)} confidence${PH && p.confidence === 'Very low' ? ', close to a coin flip' : ''}.</b> <span class="dim">${sig ? '' : esc(p.reason) + '. '}${t ? `In testing, calls this strong at minute ${t.e} were right ${pct(t.acc)} of the time.` : ''}</span></p>`);
+  trail(); cond(p, f); const T = p.trend, ic = d => d > 0 ? '<span class="up">▲ Up</span>' : d < 0 ? '<span class="down">▼ Down</span>' : '<span class="dim">Flat</span>';
+  $('#trend').innerHTML = T ? `<div class="card"><div class="row"><b>Trend</b><b class="${T.dir > 0 ? 'up' : T.dir < 0 ? 'down' : ''}">${T.label}</b></div><div class="frames">${T.frames.map(([n, d]) => `<div><span>${n}</span><b>${ic(d)}</b></div>`).join('')}</div>
+    <div class="reason"><b>Patterns now</b>${T.patterns.length ? T.patterns.map(([n, d]) => `<p>${d > 0 ? '<span class="up">▲</span>' : d < 0 ? '<span class="down">▼</span>' : '•'} ${esc(n)}</p>`).join('') : '<p>No clear pattern.</p>'}</div></div>` : '';
   $('#why').innerHTML = x ? `<h2>Why</h2><div class="card"><p>${esc(x.headline)}</p></div>
     <h3>Supports ${p.direction}</h3><div class="card">${reasons(x.supports) || '<p class="dim">Nothing notable.</p>'}</div>
     <h3>Argues against it</h3><div class="card">${reasons(x.contradicts) || '<p class="dim">Nothing notable.</p>'}</div>
@@ -499,7 +525,7 @@ function cond(p, f) {
 }
 function sources() {
   const lr = S.last_result, g = (S.gaps || []).map(g => `${g.source}: ${usd(g.price, 0)} (${g.gap_bps > 0 ? '+' : ''}${g.gap_bps} bps, usually ${g.usual_bps})`).join('<br>');
-  return `<h2>Data</h2><div class="card small">${lr ? `<div class="reason"><b>Last candle (${hm(lr.t0)})</b><p>Closed <b class="${lr.result === 'UP' ? 'up' : 'down'}" style="display:inline">${lr.result}</b>, ${usd(lr.open, 2)} to ${usd(lr.close, 2)}${lr.correct == null ? '' : lr.correct ? '. Predicted correctly.' : '. Prediction was wrong.'}</p></div>` : ''}
+  return `<h2>Data</h2>${S.auto ? `<p class="dim small">${esc(S.auto)} could not be reached, so this is using ${esc(S.primary)}. It keeps a separate record.</p>` : ''}<div class="card small">${lr ? `<div class="reason"><b>Last candle (${hm(lr.t0)})</b><p>Closed <b class="${lr.result === 'UP' ? 'up' : 'down'}" style="display:inline">${lr.result}</b>, ${usd(lr.open, 2)} to ${usd(lr.close, 2)}${lr.correct == null ? '' : lr.correct ? '. Predicted correctly.' : '. Prediction was wrong.'}</p></div>` : ''}
   ${(S.sources || []).map(s => `<div class="reason"><b><span>${esc(s.name)}</span><span class="${s.connected ? 'up' : 'down'}">${s.connected ? 'Connected' : 'Down'}</span></b>${s.connected ? '' : `<p>${esc(s.error || '')}</p>`}</div>`).join('')}
   ${Object.entries(S.polls || {}).filter(([, v]) => !v.ok).map(([k, v]) => `<div class="reason"><b><span>${esc(k)}</span><span class="down">Failing</span></b><p>${esc(v.error)}</p></div>`).join('')}
   ${g ? `<div class="reason"><b>Exchange price check</b><p>${g}</p></div>` : ''}
@@ -614,7 +640,7 @@ async function settings() {
    ${sel('strong_min_remaining', 'Only with at least', 'Late calls are easy but less useful', [[0, 'any time left'], [3, '3 min left'], [5, '5 min left'], [8, '8 min left'], [10, '10 min left']], n.strong_min_remaining, 'n')}
    ${tg('major_change', 'Major change in probability')}${sel('change_threshold', 'Counts as major at', 'Compared with the candle’s first reading', [[.1, '10 points'], [.15, '15 points'], [.2, '20 points'], [.3, '30 points']], n.change_threshold, 'n')}
    ${tg('flip', 'Prediction changes direction')}${tg('new_candle', 'New candle starts', 'Up to 96 a day')}${tg('candle_close', 'Candle result', 'Up to 96 a day')}${tg('feed_down', 'Price feed interrupted')}</div>
-   <h2>Predictions</h2><div class="card">${sel('min_prob', 'Show a signal from', 'Below this the app says NO SIGNAL', [[.5, 'Always'], [.55, '55%'], [.6, '60%'], [.65, '65%'], [.7, '70%'], [.8, '80%']], c.min_prob, 's')}
+   <h2>Predictions</h2><div class="card">${sel('min_prob', 'Show a signal from', PH ? 'Always means it picks a side every time' : 'Below this the app says NO SIGNAL', [[.5, 'Always'], [.55, '55%'], [.6, '60%'], [.65, '65%'], [.7, '70%'], [.8, '80%']], c.min_prob, 's')}
    ${sel('headline_minute', 'Judge me at', 'The one prediction per candle that counts', [[0, 'Candle open'], [3, '3 min in'], [5, '5 min in'], [10, '10 min in']], c.headline_minute, 's')}
    ${sel('neutral_bps', 'Call it FLAT within', 'Applies to future candles', [[0, 'Exact tie only'], [1, '0.01%'], [2, '0.02%'], [5, '0.05%']], c.neutral_bps, 's')}${PH ? sel('ties', 'An exact tie is', 'Match your platform’s rule', [['flat', 'FLAT'], ['up', 'UP']], c.ties, 's') : ''}</div>
    ${S && S.settlement ? `<h2>Price source</h2><div class="card small"><div class="reason"><b>Candle and prices</b><p>${esc(S.primary)}, quarter-hour boundaries</p></div><div class="reason"><b>Settlement rule</b><p>${esc(S.settlement.rule)} on ${esc(S.settlement.source)}</p></div><p class="dim" style="margin:10px 0 0">Changed on the server, not here.</p></div>` : ''}
